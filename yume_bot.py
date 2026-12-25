@@ -229,13 +229,34 @@ bot = Bot()
 
 
 @bot.tree.command(description="Post the verify and partner panel")
+@app_commands.describe(title="Panel heading", text="Main text (use \\n for a new line)",
+                       colour="Hex code, like ffb6c1", image="Banner picture")
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
-async def panel(interaction: discord.Interaction):
-    await interaction.channel.send(
-        "♡ **Welcome!** Claim your yume to get verified, or partner with us.",
-        view=Panel())
-    await interaction.response.send_message("Panel posted.", ephemeral=True)
+async def panel(interaction: discord.Interaction,
+                title: str = "♡ Welcome!",
+                text: str = "Claim your yume to get verified, or partner with us.",
+                colour: str = "ffb6c1",
+                image: discord.Attachment = None):
+    try:
+        shade = discord.Colour(int(colour.lstrip("#"), 16))
+        embed = discord.Embed(title=title[:256], colour=shade,
+                              description=text.replace("\\n", "\n")[:4000])
+        files = []
+        if image:
+            await interaction.response.defer(ephemeral=True)
+            file = await image.to_file()
+            embed.set_image(url=f"attachment://{file.filename}")
+            files.append(file)
+        await interaction.channel.send(embed=embed, files=files, view=Panel())
+    except (ValueError, discord.HTTPException):
+        message = "Couldn't post that. Check the colour, image and my permissions."
+    else:
+        message = "Panel posted."
+    if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+    else:
+        await interaction.response.send_message(message, ephemeral=True)
 
 
 @bot.tree.command(description="See which yumes are claimed")
