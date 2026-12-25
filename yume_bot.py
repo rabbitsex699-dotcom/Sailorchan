@@ -53,6 +53,36 @@ def verified_role(guild):
 
 NO_ROLE = ("You're **not verified** yet: the verified role isn't set up. Staff need to "
            "run /verifiedrole, give me Manage Roles and put my role above that one.")
+db.execute("CREATE TABLE IF NOT EXISTS partner_names "
+           "(guild INTEGER, partner INTEGER, name TEXT, PRIMARY KEY (guild, partner))")
+db.execute("CREATE TABLE IF NOT EXISTS partner_settings "
+           "(guild INTEGER PRIMARY KEY, channel INTEGER, ad TEXT)")
+
+
+def partner_settings(guild):
+    row = db.execute("SELECT channel, ad FROM partner_settings WHERE guild=?",
+                     (guild.id,)).fetchone() or (None, None)
+    return guild.get_channel(row[0] or PARTNER_CHANNEL), row[1] or OUR_AD
+
+
+def save_partner_setting(guild, column, value):
+    with db:
+        db.execute("INSERT OR IGNORE INTO partner_settings (guild) VALUES (?)", (guild.id,))
+        db.execute(f"UPDATE partner_settings SET {column}=? WHERE guild=?",
+                   (value, guild.id))
+db.execute("CREATE TABLE IF NOT EXISTS blocklist "
+           "(guild INTEGER, kind TEXT, value TEXT, PRIMARY KEY (guild, kind, value))")
+
+
+def is_listed(guild_id, name, source):
+    rows = db.execute("SELECT kind, value FROM blocklist WHERE guild=?", (guild_id,))
+    for kind, value in rows:
+        if kind == "character":  # any name order
+            if set(value.split()) <= set(name.split()):
+                return True
+        elif f" {value} " in f" {source} ":
+            return True
+    return False
 
 
 def clean(text):
@@ -111,7 +141,7 @@ class VerifyForm(discord.ui.Modal, title="Claim your yume"):
         guild, user = interaction.guild, interaction.user
         name, source = clean(self.name.value), clean(self.source.value)
 
-        if is_blocked(name, source):
+        if is_blocked(name, source) or is_listed(guild.id, name, source):
             await interaction.followup.send(
                 "❌ You're **not verified**. That answer isn't allowed, please enter a real yume.",
                 ephemeral=True)
@@ -171,16 +201,27 @@ class PartnerForm(discord.ui.Modal, title="Partnership"):
         if any(code != invite.code for code in links):
             return await reply("Your ad can only contain the invite you entered.")
 
+        channel, our_ad = partner_settings(interaction.guild)
+        if channel is None:
+            return await reply("Staff need to run /partnerchannel first.")
+
         key = (interaction.guild.id, invite.guild.id)
         if db.execute("SELECT 1 FROM partners WHERE guild=? AND partner=?", key).fetchone():
             return await reply("We're already partnered with that server.")
         with db:
             db.execute("INSERT INTO partners VALUES (?,?)", key)
 
-        channel = interaction.guild.get_channel(PARTNER_CHANNEL)
-        await channel.send(f"{self.ad.value}\n{invite.url}",
-                           allowed_mentions=discord.AllowedMentions.none())
-        await reply(f"Posted! Here's our ad to share in your server:\n\n{OUR_AD}")
+        try:
+            await channel.send(f"{self.ad.value}\n{invite.url}",
+                               allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            with db:
+                db.execute("DELETE FROM partners WHERE guild=? AND partner=?", key)
+            return await reply("I couldn't post in the partner channel.")
+        with db:
+            db.execute("INSERT OR REPLACE INTO partner_names VALUES (?,?,?)",
+                       (*key, invite.guild.name))
+        await reply(f"Posted! Here's our ad to share in your server:\n\n{our_ad}")
 
 
 class Panel(discord.ui.View):
@@ -327,6 +368,105 @@ async def unclaim(interaction: discord.Interaction, name: str, source: str):
     await interaction.response.send_message(
         "Unclaimed ♡" if done.rowcount else
         "You don't have that one. Check the spelling in /yumes.", ephemeral=True)
+
+
+class AdForm(discord.ui.Modal, title="Our partnership ad"):
+    ad = discord.ui.TextInput(label="Ad", style=discord.TextStyle.paragraph,
+                              max_length=1500)
+
+    async def on_submit(self, interaction):
+        save_partner_setting(interaction.guild, "ad", self.ad.value)
+        await interaction.response.send_message("Ad saved ♡", ephemeral=True)
+
+
+@bot.tree.command(description="Partner your server with ours")
+@app_commands.guild_only()
+async def partner(interaction: discord.Interaction):
+    await interaction.response.send_modal(PartnerForm())
+
+
+@bot.tree.command(description="Choose where partner ads are posted")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def partnerchannel(interaction: discord.Interaction, channel: discord.TextChannel):
+    save_partner_setting(interaction.guild, "channel", channel.id)
+    await interaction.response.send_message(
+        f"Partner ads will go in {channel.mention}.", ephemeral=True)
+
+
+@bot.tree.command(description="Edit our own partnership ad")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def partnerad(interaction: discord.Interaction):
+    await interaction.response.send_modal(AdForm())
+
+
+@bot.tree.command(description="List our partners")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def partners(interaction: discord.Interaction):
+    rows = db.execute(
+        "SELECT p.partner, n.name FROM partners p LEFT JOIN partner_names n "
+        "USING (guild, partner) WHERE p.guild=?", (interaction.guild.id,)).fetchall()
+    text = "\n".join(f"♡ {name or 'Unknown'} (ID {sid})" for sid, name in rows)
+    await interaction.response.send_message(
+        text[:1900] or "No partners yet.", ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(description="Remove a partner using the ID from /partners")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def partnerremove(interaction: discord.Interaction, server_id: str):
+    with db:
+        done = db.execute(
+            "DELETE FROM partners WHERE guild=? AND CAST(partner AS TEXT)=?",
+            (interaction.guild.id, server_id.strip()))
+    await interaction.response.send_message(
+        "Partner removed. Delete their ad post by hand." if done.rowcount else
+        "No partner with that ID.", ephemeral=True)
+
+
+KINDS = [app_commands.Choice(name=k, value=k) for k in ("character", "media")]
+
+
+@bot.tree.command(description="Block a character or a whole media")
+@app_commands.choices(kind=KINDS)
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def block(interaction: discord.Interaction, kind: str, name: str):
+    value = clean(name)
+    if value:
+        with db:
+            db.execute("INSERT OR IGNORE INTO blocklist VALUES (?,?,?)",
+                       (interaction.guild.id, kind, value))
+    await interaction.response.send_message(
+        f"Blocked {kind}: {value}" if value else "Type a name.", ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(description="Remove something from the block list")
+@app_commands.choices(kind=KINDS)
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def unblock(interaction: discord.Interaction, kind: str, name: str):
+    with db:
+        done = db.execute("DELETE FROM blocklist WHERE guild=? AND kind=? AND value=?",
+                          (interaction.guild.id, kind, clean(name)))
+    await interaction.response.send_message(
+        "Unblocked." if done.rowcount else "That isn't on the list.", ephemeral=True)
+
+
+@bot.tree.command(description="See blocked characters and media")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def blocklist(interaction: discord.Interaction):
+    rows = db.execute("SELECT kind, value FROM blocklist WHERE guild=? ORDER BY kind, value",
+                      (interaction.guild.id,)).fetchall()
+    text = "\n".join(f"{kind}: {value}" for kind, value in rows)
+    await interaction.response.send_message(
+        text[:1900] or "Nothing blocked yet.", ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.tree.command(description="See which yumes are claimed")
