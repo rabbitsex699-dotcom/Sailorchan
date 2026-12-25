@@ -34,6 +34,19 @@ db.execute("CREATE TABLE IF NOT EXISTS partners (guild INTEGER, partner INTEGER,
            "PRIMARY KEY (guild, partner))")
 db.execute("CREATE TABLE IF NOT EXISTS pending (channel INTEGER PRIMARY KEY, "
            "user INTEGER, name TEXT, source TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS roles (guild INTEGER PRIMARY KEY, role INTEGER)")
+
+
+def verified_role(guild):
+    """The role from /verifiedrole, only if the bot is able to give it."""
+    row = db.execute("SELECT role FROM roles WHERE guild=?", (guild.id,)).fetchone()
+    role = guild.get_role(row[0] if row else VERIFIED_ROLE)
+    ok = role and role.is_assignable() and guild.me.guild_permissions.manage_roles
+    return role if ok else None
+
+
+NO_ROLE = ("You're **not verified** yet: the verified role isn't set up. Staff need to "
+           "run /verifiedrole, give me Manage Roles and put my role above that one.")
 
 
 def clean(text):
@@ -94,7 +107,7 @@ class VerifyForm(discord.ui.Modal, title="Claim your yume"):
 
         if is_blocked(name, source):
             await interaction.followup.send(
-                "That answer isn't allowed. Please enter a real yume.",
+                "❌ You're **not verified**. That answer isn't allowed, please enter a real yume.",
                 ephemeral=True)
             return
 
@@ -112,15 +125,21 @@ class VerifyForm(discord.ui.Modal, title="Claim your yume"):
                 db.execute("INSERT OR REPLACE INTO pending VALUES (?,?,?,?)",
                            (channel.id, user.id, name, source))
             await interaction.followup.send(
-                f"That may already be claimed. Head to {channel.mention}", ephemeral=True)
+                f"❌ You're **not verified** yet. Staff will check in {channel.mention}",
+                ephemeral=True)
             return
+
+        role = verified_role(guild)
+        if role is None:
+            return await interaction.followup.send(NO_ROLE, ephemeral=True)
 
         # no await between the check and this save, so two people can't both claim
         with db:
             db.execute("INSERT OR REPLACE INTO claims VALUES (?,?,?,?)",
                        (guild.id, user.id, name, source))
-        await user.add_roles(guild.get_role(VERIFIED_ROLE))
-        await interaction.followup.send("Verified! ♡", ephemeral=True)
+        await user.add_roles(role)
+        await interaction.followup.send(
+            "✅ You're **verified**! Your yume is on the list ♡", ephemeral=True)
 
 
 class PartnerForm(discord.ui.Modal, title="Partnership"):
@@ -159,8 +178,10 @@ class PartnerForm(discord.ui.Modal, title="Partnership"):
 
 
 class Panel(discord.ui.View):
-    def __init__(self):
+    def __init__(self, verify_label="Verify ♡", partner_label="Partner ✦"):
         super().__init__(timeout=None)
+        self.verify.label = verify_label[:80]
+        self.partner.label = partner_label[:80]
 
     @discord.ui.button(label="Verify ♡", custom_id="panel:verify",
                        style=discord.ButtonStyle.primary)
@@ -188,7 +209,10 @@ class CloseView(discord.ui.View):
         if member is None:
             return await interaction.response.send_message(
                 "Nothing to approve here, or they've left.", ephemeral=True)
-        await member.add_roles(interaction.guild.get_role(VERIFIED_ROLE))
+        role = verified_role(interaction.guild)
+        if role is None:
+            return await interaction.response.send_message(NO_ROLE, ephemeral=True)
+        await member.add_roles(role)
         with db:
             db.execute("INSERT OR REPLACE INTO claims VALUES (?,?,?,?)",
                        (interaction.guild.id, *row))
@@ -219,10 +243,22 @@ class Bot(discord.Client):
         self.add_view(CloseView())
         await self.tree.sync()
 
-    async def on_member_remove(self, member):
+    async def on_ready(self):
+        # unclaim yumes of anyone who left while the bot was offline
+        for guild in self.guilds:
+            if not guild.chunked:
+                await guild.chunk()
+            for (user,) in db.execute("SELECT user FROM claims WHERE guild=?",
+                                      (guild.id,)).fetchall():
+                if guild.get_member(user) is None:
+                    with db:
+                        db.execute("DELETE FROM claims WHERE guild=? AND user=?",
+                                   (guild.id, user))
+
+    async def on_raw_member_remove(self, payload):
         with db:
             db.execute("DELETE FROM claims WHERE guild=? AND user=?",
-                       (member.guild.id, member.id))
+                       (payload.guild_id, payload.user.id))
 
 
 bot = Bot()
@@ -237,7 +273,9 @@ async def panel(interaction: discord.Interaction,
                 title: str = "♡ Welcome!",
                 text: str = "Claim your yume to get verified, or partner with us.",
                 colour: str = "ffb6c1",
-                image: discord.Attachment = None):
+                image: discord.Attachment = None,
+                verify_button: str = "Verify ♡",
+                partner_button: str = "Partner ✦"):
     try:
         shade = discord.Colour(int(colour.lstrip("#"), 16))
         embed = discord.Embed(title=title[:256], colour=shade,
@@ -248,7 +286,7 @@ async def panel(interaction: discord.Interaction,
             file = await image.to_file()
             embed.set_image(url=f"attachment://{file.filename}")
             files.append(file)
-        await interaction.channel.send(embed=embed, files=files, view=Panel())
+        await interaction.channel.send(embed=embed, files=files, view=Panel(verify_button, partner_button))
     except (ValueError, discord.HTTPException):
         message = "Couldn't post that. Check the colour, image and my permissions."
     else:
@@ -259,6 +297,20 @@ async def panel(interaction: discord.Interaction,
         await interaction.response.send_message(message, ephemeral=True)
 
 
+@bot.tree.command(description="Choose the role verified members get")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def verifiedrole(interaction: discord.Interaction, role: discord.Role):
+    if not role.is_assignable():
+        return await interaction.response.send_message(
+            "I can't give that role. Put my role above it first.", ephemeral=True)
+    with db:
+        db.execute("INSERT OR REPLACE INTO roles VALUES (?,?)",
+                   (interaction.guild.id, role.id))
+    await interaction.response.send_message(
+        f"Verified role set to {role.mention}.", ephemeral=True)
+
+
 @bot.tree.command(description="See which yumes are claimed")
 @app_commands.guild_only()
 async def yumes(interaction: discord.Interaction):
@@ -266,7 +318,11 @@ async def yumes(interaction: discord.Interaction):
                       "ORDER BY source, name", (interaction.guild.id,)).fetchall()
     pages = [""]
     for name, source, user in rows:
-        line = f"♡ {name.title()} ({source.title()}): <@{user}>\n"
+        line = f"♡ {name.title()} ({source.title()}): <@{user}>"
+        member = interaction.guild.get_member(user)
+        if member:
+            line += f" ({discord.utils.escape_markdown(member.name)})"
+        line += "\n"
         if len(pages[-1]) + len(line) > 1900:
             pages.append("")
         pages[-1] += line
