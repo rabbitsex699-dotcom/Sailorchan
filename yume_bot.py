@@ -28,8 +28,14 @@ OUR_AD = """♡ **[SERVER NAME]**
 [your invite link]"""
 
 db = sqlite3.connect("yume.db")
-db.execute("CREATE TABLE IF NOT EXISTS claims (guild INTEGER, user INTEGER, "
-           "name TEXT, source TEXT, PRIMARY KEY (guild, user))")
+CLAIMS = ("CREATE TABLE IF NOT EXISTS claims (guild INTEGER, user INTEGER, "
+          "name TEXT, source TEXT, PRIMARY KEY (guild, user, name, source))")
+db.execute(CLAIMS)
+# upgrade an older yume.db that only allowed one yume per person
+if sum(1 for column in db.execute("PRAGMA table_info(claims)") if column[5]) == 2:
+    db.executescript(f"BEGIN; ALTER TABLE claims RENAME TO old_claims; {CLAIMS}; "
+                     "INSERT INTO claims SELECT * FROM old_claims; "
+                     "DROP TABLE old_claims; COMMIT;")
 db.execute("CREATE TABLE IF NOT EXISTS partners (guild INTEGER, partner INTEGER, "
            "PRIMARY KEY (guild, partner))")
 db.execute("CREATE TABLE IF NOT EXISTS pending (channel INTEGER PRIMARY KEY, "
@@ -309,6 +315,18 @@ async def verifiedrole(interaction: discord.Interaction, role: discord.Role):
                    (interaction.guild.id, role.id))
     await interaction.response.send_message(
         f"Verified role set to {role.mention}.", ephemeral=True)
+
+
+@bot.tree.command(description="Give up one of your yumes")
+@app_commands.guild_only()
+async def unclaim(interaction: discord.Interaction, name: str, source: str):
+    with db:
+        done = db.execute(
+            "DELETE FROM claims WHERE guild=? AND user=? AND name=? AND source=?",
+            (interaction.guild.id, interaction.user.id, clean(name), clean(source)))
+    await interaction.response.send_message(
+        "Unclaimed ♡" if done.rowcount else
+        "You don't have that one. Check the spelling in /yumes.", ephemeral=True)
 
 
 @bot.tree.command(description="See which yumes are claimed")
